@@ -74,6 +74,13 @@ class Intent(BaseModel):
     answer: str | None = None
 
 
+def _history_lines(history: list[dict]) -> list[str]:
+    if not history:
+        return []
+    lines = [f"{'System' if m['direction'] == 'out' else 'User'}: {m['body']}" for m in history]
+    return ["", "Recent message history (oldest first):", *lines]
+
+
 def _build_context(med: Medication, history: list[dict], today: date) -> str:
     lines = [
         f"Today's date: {today.isoformat()}",
@@ -89,12 +96,7 @@ def _build_context(med: Medication, history: list[dict], today: date) -> str:
     ]
     if med.notes:
         lines.append(f"- Notes: {med.notes}")
-    if history:
-        lines.append("")
-        lines.append("Recent message history (oldest first):")
-        for m in history:
-            who = "System" if m["direction"] == "out" else "User"
-            lines.append(f"{who}: {m['body']}")
+    lines += _history_lines(history)
     return "\n".join(lines)
 
 
@@ -178,12 +180,7 @@ def _build_fill_confirmation_context(
         f"Today's date: {today.isoformat()}",
         f"Proposed fill date for {med.med} {med.dose}: {proposed_date.isoformat()}",
     ]
-    if history:
-        lines.append("")
-        lines.append("Recent message history (oldest first):")
-        for m in history:
-            who = "System" if m["direction"] == "out" else "User"
-            lines.append(f"{who}: {m['body']}")
+    lines += _history_lines(history)
     return "\n".join(lines)
 
 

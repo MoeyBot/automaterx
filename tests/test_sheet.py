@@ -2,6 +2,7 @@ from datetime import date
 
 import pytest
 
+import app.sheet as sheet_mod
 from app.sheet import SheetValidationError, parse_records
 from tests.conftest import GOOD_ROW
 
@@ -46,3 +47,36 @@ def test_default_lead_days_when_blank():
     row = {**GOOD_ROW, "lead_days": ""}
     med = parse_records([row])[0]
     assert med.lead_days == 7
+
+
+class FakeWorksheet:
+    def __init__(self, records):
+        self.records, self.updates = records, []
+
+    def get_all_records(self, **kwargs):
+        return self.records
+
+    def row_values(self, row):
+        return list(self.records[0])
+
+    def update_cell(self, row, col, value):
+        self.updates.append((row, col, value))
+
+
+def test_mark_filled_writes_only_the_matching_cell(monkeypatch):
+    ws = FakeWorksheet([{**GOOD_ROW, "med": "Metformin"}, GOOD_ROW])
+    monkeypatch.setattr(sheet_mod, "_worksheet", lambda s: ws)
+
+    sheet_mod.mark_filled(None, "lisinopril_10mg", date(2026, 9, 6))
+
+    column = list(GOOD_ROW).index("last_filled") + 1
+    assert ws.updates == [(3, column, "2026-09-06")]
+
+
+def test_mark_filled_unknown_med_writes_nothing(monkeypatch):
+    ws = FakeWorksheet([GOOD_ROW])
+    monkeypatch.setattr(sheet_mod, "_worksheet", lambda s: ws)
+
+    with pytest.raises(ValueError):
+        sheet_mod.mark_filled(None, "nope", date(2026, 9, 6))
+    assert ws.updates == []

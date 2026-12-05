@@ -2,12 +2,12 @@
 
 name: Fly Deploy
 on:
-  push:
-    branches:
-      - main
-      - master
+  workflow_dispatch: # manual only: auto-deploy is off while there is no Fly machine
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
   deploy:
+    needs: test
     name: Deploy app
     runs-on: ubuntu-latest
     concurrency: deploy-group    # optional: ensure only one action runs at a time

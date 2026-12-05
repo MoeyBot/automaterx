@@ -240,6 +240,16 @@ def get_call(conn, provider_call_sid: str) -> dict | None:
     return dict(row) if row else None
 
 
+def has_call_in_progress(conn, med_key: str) -> bool:
+    # The one-hour limit stops a lost hangup webhook (e.g. a restart mid-call) from blocking retries forever.
+    row = conn.execute(
+        "SELECT 1 FROM calls WHERE med_key = ? AND ended_at IS NULL "
+        "AND started_at > datetime('now', '-1 hour')",
+        (med_key,),
+    ).fetchone()
+    return row is not None
+
+
 def set_call_outcome(conn, provider_call_sid: str, outcome: str) -> None:
     """Sets an interim outcome (e.g. 'voicemail') while the call is still in progress."""
     conn.execute(

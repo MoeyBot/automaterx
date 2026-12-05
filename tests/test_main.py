@@ -1,3 +1,4 @@
+from datetime import date
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -5,7 +6,7 @@ from telnyx.lib.webhooks_ed25519 import WebhookVerificationError
 
 import app.main as main_mod
 from app.db import get_conn
-from app.models import create_call, set_call_outcome, upsert_thread_state
+from app.models import create_call, get_call, get_thread, set_call_outcome, upsert_thread_state
 from app.voice import (
     DISCLOSURE_GREETING,
     INTERRUPTION_MARKER,
@@ -345,3 +346,75 @@ def test_empty_dtmf_frame_is_ignored(settings, one_med, monkeypatch):
         ws.receive_json()
 
     assert calls == ["Anyone there?"], "a digitless dtmf frame must not burn a model call"
+
+
+def _finish(settings, one_med, monkeypatch, summarize, turns, amd=None):
+    """Runs call finalization and returns (call row, thread state, texts, Sheet writes)."""
+    sent, written = [], []
+    monkeypatch.setattr(main_mod, "summarize_call", summarize)
+    monkeypatch.setattr(main_mod, "send_sms", lambda s, body: sent.append(body))
+    monkeypatch.setattr(main_mod, "mark_filled", lambda s, key, on: written.append((key, on)))
+    monkeypatch.setattr(main_mod, "local_today", lambda s: date(2026, 9, 6))
+    with get_conn(str(settings.db_file)) as conn:
+        create_call(conn, one_med.med_key, "ccid")
+        if amd:
+            set_call_outcome(conn, "ccid", amd)
+
+    main_mod._finish_call_and_notify(settings, one_med, "ccid", turns)
+
+    with get_conn(str(settings.db_file)) as conn:
+        return get_call(conn, "ccid"), get_thread(conn, one_med.med_key).state, sent, written
+
+
+def test_successful_call_writes_local_date_to_sheet(settings, one_med, monkeypatch):
+    summary = CallSummary(outcome="sent_to_pharmacy", detail="Sent.")
+    _, state, sent, written = _finish(settings, one_med, monkeypatch, lambda *a: summary, [])
+
+    assert state == "DONE"
+    assert written == [(one_med.med_key, date(2026, 9, 6))]
+    assert len(sent) == 1
+
+
+def test_summary_failure_still_closes_the_call(settings, one_med, monkeypatch):
+    def boom(*args):
+        raise RuntimeError("Anthropic down")
+
+    call, state, sent, written = _finish(settings, one_med, monkeypatch, boom, [])
+
+    assert (call["outcome"], state, written) == ("unclear", "FAILED", [])
+    assert len(sent) == 1
+
+
+def test_amd_voicemail_is_not_overwritten_by_a_summary(settings, one_med, monkeypatch):
+    def unexpected(*args):
+        raise AssertionError("must not summarize a voicemail")
+
+    call, _, sent, _ = _finish(settings, one_med, monkeypatch, unexpected, [], amd="voicemail")
+
+    assert call["outcome"] == "voicemail"
+    assert "no message left" in sent[0]
+
+
+def test_machine_detection_mid_call_leaves_the_voicemail_script(settings, one_med, monkeypatch):
+    with get_conn(str(settings.db_file)) as conn:
+        create_call(conn, one_med.med_key, "ccid-amd")
+    sent = []
+    client = _relay_client(settings, one_med, monkeypatch, None, None, sent)
+    event = SimpleNamespace(
+        data=SimpleNamespace(
+            event_type="call.machine.detection.ended",
+            payload=SimpleNamespace(call_control_id="ccid-amd", result="machine"),
+        )
+    )
+    monkeypatch.setattr(main_mod, "_verify_telnyx_webhook", lambda s, p, h: event)
+    monkeypatch.setattr(main_mod, "next_call_action", lambda *a: CallAction(action="speak", text="Hello."))
+
+    with client.websocket_connect(_relay_url(settings, one_med)) as ws:
+        ws.send_json({"type": "setup", "call_control_id": "ccid-amd"})
+        ws.send_json({"type": "prompt", "last": True, "voicePrompt": "Leave a message."})
+        ws.receive_json()  # proves setup has registered the relay
+        client.post("/voice/status", content=b"{}")
+        assert settings.owner_phone in ws.receive_json()["token"]
+        assert ws.receive_json() == {"type": "end"}
+
+    assert "left a callback message" in sent[0]

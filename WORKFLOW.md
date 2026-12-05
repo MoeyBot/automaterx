@@ -19,7 +19,7 @@ sequenceDiagram
     Sched->>App: run_nudge_check
     App->>Sheet: load_medications (fresh read)
     App->>DB: check each due medication's thread
-    Note over App,DB: skip if already AWAITING_REPLY / SNOOZED (not yet due) / CALLING
+    Note over App,DB: skip if AWAITING_REPLY (this cycle) / SNOOZED (not yet due) / CALLING / AWAITING_FILL_CONFIRMATION (until the claimed fill runs low)
     App->>Owner: SMS nudge
     App->>DB: mark_nudged → state=AWAITING_REPLY, schedules next_followup_at
 ```

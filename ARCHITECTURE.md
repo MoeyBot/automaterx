@@ -94,6 +94,7 @@ stateDiagram-v2
     AWAITING_REPLY --> AWAITING_FILL_CONFIRMATION: mark_filled
     AWAITING_REPLY --> AWAITING_REPLY: question / unclear (follow-up clock resets)
     SNOOZED --> AWAITING_REPLY: snooze_until passes, re-nudged
+    AWAITING_REPLY --> AWAITING_REPLY: next refill cycle, re-nudged
     AWAITING_FILL_CONFIRMATION --> AWAITING_FILL_CONFIRMATION: corrected (new date proposed)
     AWAITING_FILL_CONFIRMATION --> IDLE: confirmed (Sheet written) / cancelled
     CALLING --> DONE: sent_to_pharmacy
@@ -123,6 +124,9 @@ the follow-up schedule.
   prescriber's office repeatedly.
 
 ## Deployment
+
+Auto-deploy is off (the Fly machine was deleted). Deploy by running the `Fly Deploy` workflow by hand,
+which runs the tests first.
 
 `Dockerfile` does a `uv`-based build on `python:3.12-slim`. `fly.toml` targets Fly.io with:
 

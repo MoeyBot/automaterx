@@ -21,6 +21,20 @@ from app.voice import (
 BASE_URL = "https://example.trycloudflare.com"
 
 
+@pytest.fixture
+def dial_calls(monkeypatch):
+    """Fakes the Telnyx client and records every dial."""
+    calls = []
+
+    def dial(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(data=SimpleNamespace(call_control_id="fake_ccid"))
+
+    client = SimpleNamespace(calls=SimpleNamespace(dial=dial))
+    monkeypatch.setattr(voice_mod, "Telnyx", lambda api_key: client)
+    return calls
+
+
 def test_build_fact_sheet_includes_identity_and_medication(settings, one_med):
     sheet = build_fact_sheet(settings, one_med)
     assert settings.patient_name in sheet
@@ -57,20 +71,7 @@ def test_build_relay_url_uses_wss_scheme():
     assert "token=" in url
 
 
-def test_place_refill_call_dials_and_persists_state(settings, one_med, monkeypatch):
-    dial_calls = []
-
-    class FakeCalls:
-        def dial(self, **kwargs):
-            dial_calls.append(kwargs)
-            return SimpleNamespace(data=SimpleNamespace(call_control_id="fake_ccid"))
-
-    class FakeTelnyxClient:
-        def __init__(self, api_key):
-            self.calls = FakeCalls()
-
-    monkeypatch.setattr(voice_mod, "Telnyx", FakeTelnyxClient)
-
+def test_place_refill_call_dials_and_persists_state(settings, one_med, dial_calls):
     with get_conn(str(settings.db_file)) as conn:
         call_control_id = place_refill_call(settings, one_med, BASE_URL, conn)
 
@@ -90,20 +91,7 @@ def test_place_refill_call_dials_and_persists_state(settings, one_med, monkeypat
     assert thread_row["state"] == "CALLING"
 
 
-def test_place_refill_call_blocked_by_daily_cap(settings, one_med, monkeypatch):
-    dial_calls = []
-
-    class FakeCalls:
-        def dial(self, **kwargs):
-            dial_calls.append(kwargs)
-            return SimpleNamespace(data=SimpleNamespace(call_control_id="fake_ccid"))
-
-    class FakeTelnyxClient:
-        def __init__(self, api_key):
-            self.calls = FakeCalls()
-
-    monkeypatch.setattr(voice_mod, "Telnyx", FakeTelnyxClient)
-
+def test_place_refill_call_blocked_by_daily_cap(settings, one_med, dial_calls):
     with get_conn(str(settings.db_file)) as conn:
         for i in range(settings.max_calls_per_day):
             create_call(conn, one_med.med_key, f"prior_call_{i}")
@@ -114,20 +102,7 @@ def test_place_refill_call_blocked_by_daily_cap(settings, one_med, monkeypatch):
     assert dial_calls == []
 
 
-def test_place_refill_call_allowed_just_under_cap(settings, one_med, monkeypatch):
-    dial_calls = []
-
-    class FakeCalls:
-        def dial(self, **kwargs):
-            dial_calls.append(kwargs)
-            return SimpleNamespace(data=SimpleNamespace(call_control_id="fake_ccid"))
-
-    class FakeTelnyxClient:
-        def __init__(self, api_key):
-            self.calls = FakeCalls()
-
-    monkeypatch.setattr(voice_mod, "Telnyx", FakeTelnyxClient)
-
+def test_place_refill_call_allowed_just_under_cap(settings, one_med, dial_calls):
     with get_conn(str(settings.db_file)) as conn:
         for i in range(settings.max_calls_per_day - 1):
             create_call(conn, one_med.med_key, f"prior_call_{i}")
@@ -138,20 +113,7 @@ def test_place_refill_call_allowed_just_under_cap(settings, one_med, monkeypatch
     assert len(dial_calls) == 1
 
 
-def test_place_refill_call_ignores_calls_from_before_today(settings, one_med, monkeypatch):
-    dial_calls = []
-
-    class FakeCalls:
-        def dial(self, **kwargs):
-            dial_calls.append(kwargs)
-            return SimpleNamespace(data=SimpleNamespace(call_control_id="fake_ccid"))
-
-    class FakeTelnyxClient:
-        def __init__(self, api_key):
-            self.calls = FakeCalls()
-
-    monkeypatch.setattr(voice_mod, "Telnyx", FakeTelnyxClient)
-
+def test_place_refill_call_ignores_calls_from_before_today(settings, one_med, dial_calls):
     with get_conn(str(settings.db_file)) as conn:
         for i in range(settings.max_calls_per_day):
             create_call(conn, one_med.med_key, f"old_call_{i}")
@@ -238,20 +200,8 @@ def test_interruption_before_any_assistant_turn_is_a_noop():
     assert turns == []
 
 
-def test_dial_omits_the_relay_interruption_fields(settings, one_med, monkeypatch):
+def test_dial_omits_the_relay_interruption_fields(settings, one_med, dial_calls):
     """The greeting carries the disclosure, but locking it breaks Conversation Relay outright."""
-    dial_calls = []
-
-    class FakeCalls:
-        def dial(self, **kwargs):
-            dial_calls.append(kwargs)
-            return SimpleNamespace(data=SimpleNamespace(call_control_id="fake_ccid"))
-
-    class FakeTelnyxClient:
-        def __init__(self, api_key):
-            self.calls = FakeCalls()
-
-    monkeypatch.setattr(voice_mod, "Telnyx", FakeTelnyxClient)
     with get_conn(str(settings.db_file)) as conn:
         place_refill_call(settings, one_med, BASE_URL, conn)
 
@@ -263,3 +213,14 @@ def test_dial_omits_the_relay_interruption_fields(settings, one_med, monkeypatch
     # resolved against the live API, keeping it out of the payload is what keeps calls working.
     assert "interruptible_greeting" not in config
     assert "interruption_settings" not in config
+
+
+def test_empty_relay_secret_rejects_even_a_matching_token():
+    assert not verify_relay_token("", "rid", "med", sign_relay_token("", "rid", "med"))
+
+
+def test_no_dial_without_a_relay_secret(settings, one_med, dial_calls):
+    settings.relay_signing_secret = ""
+    with get_conn(str(settings.db_file)) as conn, pytest.raises(RuntimeError):
+        place_refill_call(settings, one_med, BASE_URL, conn)
+    assert dial_calls == []

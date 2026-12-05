@@ -9,6 +9,7 @@ from app.models import (
     Thread,
     get_active_thread,
     get_thread,
+    has_call_in_progress,
     log_message,
     recent_messages,
     resolve_pending_fill,
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 NO_ACTIVE_THREAD_REPLY = (
     "I don't have an open refill reminder to match that to yet. I'll text you when one comes up."
 )
+CLASSIFY_FAILED_REPLY = "I couldn't process that just now, so nothing changed. Please try again in a bit."
 
 
 def _match_med_by_name(meds: list[Medication], body: str) -> Medication | None:
@@ -61,20 +63,22 @@ def handle_inbound_reply(settings: Settings, body: str, base_url: str) -> str:
         return "I can't reach your med sheet right now — try again in a bit."
 
     with get_conn(str(settings.db_file)) as conn:
-        log_message(conn, None, "in", body)
-
         thread = _resolve_thread(conn, meds, body)
         if thread is None:
+            log_message(conn, None, "in", body)
             log_message(conn, None, "out", NO_ACTIVE_THREAD_REPLY)
             return NO_ACTIVE_THREAD_REPLY
 
         med = next((m for m in meds if m.med_key == thread.med_key), None)
         if med is None:
             reply = f"I lost track of that medication in the sheet ({thread.med_key}) — could you check it?"
+            log_message(conn, thread.med_key, "in", body)
             log_message(conn, thread.med_key, "out", reply)
             return reply
 
+        # Read history before logging this text, which the classifier receives separately.
         history = recent_messages(conn, med.med_key, limit=10)
+        log_message(conn, med.med_key, "in", body)
         today = local_today(settings)
 
         if thread.state == "AWAITING_FILL_CONFIRMATION":
@@ -96,9 +100,15 @@ def _handle_decision_reply(
     today,
     base_url: str,
 ) -> str:
-    intent = classify_reply(settings, med, history, body, today)
+    try:
+        intent = classify_reply(settings, med, history, body, today)
+    except Exception:
+        logger.exception("Failed to classify a reply for %s", med.med_key)
+        return CLASSIFY_FAILED_REPLY
 
-    if intent.kind == "request_refill":
+    if intent.kind == "request_refill" and has_call_in_progress(conn, med.med_key):
+        reply = f"I'm already calling about {med.med} {med.dose}. I'll text you how it went."
+    elif intent.kind == "request_refill":
         try:
             place_refill_call(settings, med, base_url, conn)
             reply = (
@@ -155,7 +165,11 @@ def _handle_fill_confirmation(
     settings: Settings, conn, med: Medication, thread: Thread, history: list[dict], body: str, today
 ) -> str:
     proposed_date = thread.pending_fill_date
-    confirmation = classify_fill_confirmation(settings, med, proposed_date, history, body, today)
+    try:
+        confirmation = classify_fill_confirmation(settings, med, proposed_date, history, body, today)
+    except Exception:
+        logger.exception("Failed to classify a fill confirmation for %s", med.med_key)
+        return CLASSIFY_FAILED_REPLY
 
     if confirmation.kind == "confirmed":
         try:
