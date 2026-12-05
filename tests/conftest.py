@@ -33,6 +33,7 @@ def settings(tmp_path):
         telnyx_public_key="xxxx",
         telnyx_from_number="+15125550001",
         anthropic_api_key="sk-xxxx",
+        relay_signing_secret="test-relay-secret",
         google_service_account_json="",
         google_sheet_id="",
         db_path=str(db_path),

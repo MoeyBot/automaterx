@@ -259,7 +259,8 @@ def sign_relay_token(secret: str, rid: str, med_key: str) -> str:
 
 
 def verify_relay_token(secret: str, rid: str, med_key: str, token: str) -> bool:
-    return hmac.compare_digest(sign_relay_token(secret, rid, med_key), token)
+    # An empty secret would make every token forgeable.
+    return bool(secret) and hmac.compare_digest(sign_relay_token(secret, rid, med_key), token)
 
 
 def build_relay_url(base_url: str, secret: str, rid: str, med_key: str) -> str:
@@ -281,6 +282,9 @@ def place_refill_call(settings: Settings, med: Medication, base_url: str, conn) 
     hold a connection mid-transaction when this fires, and SQLite only allows one writer at a
     time, so a second connection here would deadlock against the caller's uncommitted writes.
     """
+    if not settings.relay_signing_secret:
+        raise RuntimeError("RELAY_SIGNING_SECRET is not set; refusing to place a call")
+
     placed_today = count_calls_since(conn, _start_of_today_utc(settings))
     if placed_today >= settings.max_calls_per_day:
         raise CallCapExceeded(

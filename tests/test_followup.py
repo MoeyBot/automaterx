@@ -1,5 +1,7 @@
 from datetime import datetime, timedelta
 
+import pytest
+
 import app.followup as followup_mod
 from app.db import get_conn
 from app.models import mark_nudged
@@ -140,3 +142,30 @@ def test_sheet_unreachable_fails_silently(settings, monkeypatch):
     followed_up = followup_mod.run_followup_check(settings)
     assert followed_up == []
     assert sent == []
+
+
+def test_failed_send_keeps_earlier_followups(settings, one_med, monkeypatch):
+    now = datetime(2026, 9, 6, 14, 0, 0)
+    second = one_med.model_copy(update={"med": "Metformin"})
+    for med in (one_med, second):
+        _seed_awaiting_reply(
+            settings, med.med_key, next_followup_at=now - timedelta(hours=1), first_nudged_at=now
+        )
+    sent = []
+
+    def send(s, body):
+        if sent:
+            raise ConnectionError("Telnyx down")
+        sent.append(body)
+
+    monkeypatch.setattr(followup_mod, "load_medications", lambda s: [one_med, second])
+    monkeypatch.setattr(followup_mod, "send_sms", send)
+    monkeypatch.setattr(followup_mod, "now_utc", lambda: now)
+
+    with pytest.raises(ConnectionError):
+        followup_mod.run_followup_check(settings)
+    with get_conn(str(settings.db_file)) as conn:
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM threads WHERE next_followup_at <= ?", (now.isoformat(sep=" "),)
+        ).fetchone()[0]
+    assert pending == 1, "only the failed one is still due"

@@ -1,11 +1,11 @@
 import logging
-from datetime import date
+from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
 from app.config import Settings
 from app.db import get_conn
 from app.followup import next_followup_time, now_utc
-from app.models import get_thread, log_message, mark_nudged
+from app.models import Medication, Thread, get_thread, log_message, mark_nudged
 from app.sheet import SheetValidationError, load_medications
 from app.sms import send_sms
 
@@ -13,13 +13,16 @@ logger = logging.getLogger(__name__)
 
 
 def local_today(settings: Settings) -> date:
-    return date.today() if not settings.timezone else _now_in_tz(settings.timezone).date()
+    return datetime.now(ZoneInfo(settings.timezone)).date()
 
 
-def _now_in_tz(tz_name: str):
-    from datetime import datetime
-
-    return datetime.now(ZoneInfo(tz_name))
+def _from_earlier_cycle(settings: Settings, thread: Thread, med: Medication) -> bool:
+    """Whether the open reminder predates the current refill cycle (the Sheet has moved on, or
+    the last cycle was never answered), so it must not block a new one."""
+    if thread.first_nudged_at is None:
+        return False
+    nudged_on = thread.first_nudged_at.replace(tzinfo=UTC).astimezone(ZoneInfo(settings.timezone)).date()
+    return nudged_on < med.nudge_date
 
 
 def run_nudge_check(settings: Settings) -> list[str]:
@@ -50,9 +53,15 @@ def run_nudge_check(settings: Settings) -> list[str]:
                 if today < thread.snooze_until:
                     continue
             if thread is not None and thread.state == "AWAITING_REPLY":
-                continue  # already nudged, waiting on a reply
+                if not _from_earlier_cycle(settings, thread, med):
+                    continue  # already nudged, waiting on a reply
             if thread is not None and thread.state == "CALLING":
                 continue
+            if thread is not None and thread.state == "AWAITING_FILL_CONFIRMATION":
+                # Stay quiet only while the unconfirmed fill date would still cover today.
+                claimed = med.model_copy(update={"last_filled": thread.pending_fill_date})
+                if not claimed.is_due(today):
+                    continue
 
             if not med.is_due(today):
                 continue
@@ -64,6 +73,7 @@ def run_nudge_check(settings: Settings) -> list[str]:
             send_sms(settings, body)
             log_message(conn, med.med_key, "out", body)
             mark_nudged(conn, med.med_key, next_followup_time(settings, now_utc()))
+            conn.commit()  # the text is out; a later failure must not undo the record of it
             nudged.append(med.med_key)
 
     return nudged

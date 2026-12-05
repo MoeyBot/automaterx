@@ -1,9 +1,11 @@
 from datetime import date, datetime
 
+import pytest
+
 import app.reply as reply_mod
 from app.db import get_conn
 from app.intent import FillConfirmation, Intent
-from app.models import mark_nudged, set_pending_fill
+from app.models import create_call, mark_nudged, set_pending_fill, upsert_thread_state
 from app.voice import CallCapExceeded
 
 BASE_URL = "https://example.trycloudflare.com"
@@ -284,3 +286,64 @@ def test_sheet_unreachable_gives_graceful_reply(settings, monkeypatch):
 
     result = reply_mod.handle_inbound_reply(settings, "yes", BASE_URL)
     assert "can't reach" in result.lower()
+
+
+def test_history_includes_earlier_owner_texts_but_not_the_current_one(settings, one_med, monkeypatch):
+    _seed_awaiting_reply(settings, one_med.med_key)
+    monkeypatch.setattr(reply_mod, "load_medications", lambda s: [one_med])
+    histories = []
+
+    def classify(s, med, history, body, today):
+        histories.append([m["body"] for m in history])
+        return Intent(kind="question", answer="ok")
+
+    monkeypatch.setattr(reply_mod, "classify_reply", classify)
+    reply_mod.handle_inbound_reply(settings, "first", BASE_URL)
+    reply_mod.handle_inbound_reply(settings, "second", BASE_URL)
+
+    assert histories == [[], ["first", "ok"]]
+
+
+@pytest.mark.parametrize("pending_fill", [False, True])
+def test_classifier_error_still_replies(settings, one_med, monkeypatch, pending_fill):
+    _seed_awaiting_reply(settings, one_med.med_key)
+    if pending_fill:
+        with get_conn(str(settings.db_file)) as conn:
+            set_pending_fill(conn, one_med.med_key, date(2026, 9, 5))
+
+    def boom(*args):
+        raise ValueError("bad date from model")
+
+    monkeypatch.setattr(reply_mod, "load_medications", lambda s: [one_med])
+    monkeypatch.setattr(reply_mod, "classify_reply", boom)
+    monkeypatch.setattr(reply_mod, "classify_fill_confirmation", boom)
+
+    assert reply_mod.handle_inbound_reply(settings, "yes", BASE_URL) == reply_mod.CLASSIFY_FAILED_REPLY
+
+
+def test_no_second_call_while_one_is_running(settings, one_med, monkeypatch):
+    with get_conn(str(settings.db_file)) as conn:
+        create_call(conn, one_med.med_key, "ccid-open")
+        upsert_thread_state(conn, one_med.med_key, "CALLING")
+    monkeypatch.setattr(reply_mod, "load_medications", lambda s: [one_med])
+    monkeypatch.setattr(reply_mod, "classify_reply", lambda *a: Intent(kind="request_refill"))
+    calls = []
+    monkeypatch.setattr(reply_mod, "place_refill_call", lambda *a: calls.append(a))
+
+    assert "already calling" in reply_mod.handle_inbound_reply(settings, "yes", BASE_URL)
+    assert calls == []
+
+
+def test_a_stale_unfinished_call_does_not_block_retrying(settings, one_med, monkeypatch):
+    with get_conn(str(settings.db_file)) as conn:
+        create_call(conn, one_med.med_key, "ccid-lost")
+        upsert_thread_state(conn, one_med.med_key, "CALLING")
+        conn.execute("UPDATE calls SET started_at = datetime('now', '-2 hours')")
+    monkeypatch.setattr(reply_mod, "load_medications", lambda s: [one_med])
+    monkeypatch.setattr(reply_mod, "classify_reply", lambda *a: Intent(kind="request_refill"))
+    calls = []
+    monkeypatch.setattr(reply_mod, "place_refill_call", lambda *a: calls.append(a))
+
+    reply_mod.handle_inbound_reply(settings, "try again", BASE_URL)
+
+    assert len(calls) == 1

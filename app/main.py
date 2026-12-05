@@ -1,7 +1,6 @@
 import json
 import logging
 from contextlib import asynccontextmanager
-from datetime import date
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -23,13 +22,14 @@ from app.models import (
     set_call_outcome,
     upsert_thread_state,
 )
-from app.nudge import run_nudge_check
+from app.nudge import local_today, run_nudge_check
 from app.reply import handle_inbound_reply
 from app.sheet import load_medications, mark_filled
 from app.sms import send_sms
 from app.voice import (
     DISCLOSURE_GREETING,
     VOICEMAIL_SCRIPT,
+    CallSummary,
     apply_interruption,
     is_usable_utterance,
     next_call_action,
@@ -131,7 +131,7 @@ async def sms_inbound(request: Request):
 # Live calls in progress, keyed by call_control_id — lets /voice/status (AMD result) reach into
 # an already-open /voice/relay websocket to cut it over to the voicemail script. Single-process
 # in-memory state is fine here per PLAN.md §2 (the websocket is why this isn't serverless).
-_active_relays: dict[str, WebSocket] = {}
+_active_relays: dict[str, tuple[WebSocket, list[dict]]] = {}
 
 # Calls whose relay websocket has connected at some point in this process. `_active_relays`
 # can't answer "did a relay ever run for this call?" — an entry disappears when the socket
@@ -141,7 +141,9 @@ _active_relays: dict[str, WebSocket] = {}
 _seen_relays: set[str] = set()
 
 
-async def _send_voicemail_and_close(websocket: WebSocket, settings: Settings, med: Medication) -> None:
+async def _send_voicemail_and_close(
+    websocket: WebSocket, settings: Settings, med: Medication, turns: list[dict]
+) -> None:
     script = VOICEMAIL_SCRIPT.format(
         patient_name=settings.patient_name,
         med=med.med,
@@ -149,6 +151,7 @@ async def _send_voicemail_and_close(websocket: WebSocket, settings: Settings, me
         callback=settings.owner_phone,
     )
     await websocket.send_json({"type": "text", "token": script, "last": True})
+    turns.append({"role": "assistant", "content": script})
     await websocket.send_json({"type": "end"})
     await websocket.close()
 
@@ -160,11 +163,36 @@ def _finish_call_and_notify(
         # Only an existing-but-already-finalized row means someone else handled this. A
         # missing row is a different problem, and staying silent about a finished call is
         # worse than a duplicate text, so fall through and notify.
-        if get_call(conn, call_control_id) is not None and not claim_call_finalization(conn, call_control_id):
+        call_row = get_call(conn, call_control_id)
+        if call_row is not None and not claim_call_finalization(conn, call_control_id):
             logger.info("Call %s was already finalized; skipping", call_control_id)
             return
 
-    summary = summarize_call(settings, med, turns)
+    if call_row is not None and call_row["outcome"] == "voicemail":
+        # AMD's finding is definitive; don't let a model guess over it.
+        script = VOICEMAIL_SCRIPT.format(
+            patient_name=settings.patient_name,
+            med=med.med,
+            dose=med.dose,
+            callback=settings.owner_phone,
+        )
+        left = any(t["content"] == script for t in turns)
+        detail = (
+            "Reached voicemail and left a callback message."
+            if left
+            else "Reached voicemail; no message left."
+        )
+        summary = CallSummary(outcome="voicemail", detail=detail)
+    else:
+        try:
+            summary = summarize_call(settings, med, turns)
+        except Exception:
+            # The call is already claimed, so nothing else will finalize it.
+            logger.exception("Failed to summarize call %s", call_control_id)
+            summary = CallSummary(
+                outcome="unclear",
+                detail="I couldn't summarize it, so please check with the office whether it went through.",
+            )
 
     with get_conn(str(settings.db_file)) as conn:
         finish_call(conn, call_control_id, summary.outcome, json.dumps(turns), summary.detail)
@@ -172,7 +200,7 @@ def _finish_call_and_notify(
 
     if summary.outcome == "sent_to_pharmacy":
         try:
-            mark_filled(settings, med.med_key, date.today())
+            mark_filled(settings, med.med_key, local_today(settings))
         except Exception:
             logger.exception("Failed to write last_filled back to the Sheet for %s", med.med_key)
 
@@ -339,13 +367,13 @@ async def voice_relay(websocket: WebSocket):
             if msg_type == "setup":
                 call_control_id = msg.get("call_control_id") or msg.get("callControlId")
                 if call_control_id:
-                    _active_relays[call_control_id] = websocket
+                    _active_relays[call_control_id] = (websocket, turns)
                     _seen_relays.add(call_control_id)
                     with get_conn(str(settings.db_file)) as conn:
                         call_row = get_call(conn, call_control_id)
                     if call_row and call_row["outcome"] == "voicemail":
                         # AMD already flagged a machine before this websocket connected.
-                        await _send_voicemail_and_close(websocket, settings, med)
+                        await _send_voicemail_and_close(websocket, settings, med, turns)
                         break
                 continue
 
@@ -359,7 +387,7 @@ async def voice_relay(websocket: WebSocket):
                 raw_text = msg.get("voicePrompt") or msg.get("text") or msg.get("transcript") or ""
                 caller_text = str(raw_text).strip()
                 if not is_usable_utterance(caller_text, last_spoken):
-                    logger.info("Ignoring non-actionable prompt frame: %r", caller_text)
+                    logger.info("Ignoring non-actionable prompt frame (%d chars)", len(caller_text))
                     continue
                 ended, spoken = await _run_agent_turn(websocket, settings, med, turns, caller_text)
                 if spoken is not None:
@@ -436,13 +464,14 @@ async def voice_status(request: Request):
                 set_call_outcome(conn, call_control_id, "voicemail")
                 call_row = get_call(conn, call_control_id)
 
-            websocket = _active_relays.get(call_control_id)
-            if websocket is not None and call_row is not None:
+            relay = _active_relays.get(call_control_id)
+            if relay is not None and call_row is not None:
+                websocket, turns = relay
                 try:
                     meds = load_medications(settings)
                     med = next((m for m in meds if m.med_key == call_row["med_key"]), None)
                     if med is not None:
-                        await _send_voicemail_and_close(websocket, settings, med)
+                        await _send_voicemail_and_close(websocket, settings, med, turns)
                 except Exception:
                     logger.exception("Sheet unreadable while handling an AMD result")
 

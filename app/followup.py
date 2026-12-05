@@ -94,6 +94,7 @@ def run_followup_check(settings: Settings) -> list[str]:
                 send_sms(settings, body)
                 log_message(conn, med.med_key, "out", body)
                 mark_followup_final_sent(conn, med.med_key)
+                conn.commit()
                 continue
 
             if not _within_window(settings, now):
@@ -106,6 +107,7 @@ def run_followup_check(settings: Settings) -> list[str]:
             send_sms(settings, body)
             log_message(conn, med.med_key, "out", body)
             set_next_followup_at(conn, med.med_key, next_followup_time(settings, now))
+            conn.commit()  # the text is out; a later failure must not undo the record of it
             followed_up.append(med.med_key)
 
     return followed_up
